@@ -1072,8 +1072,28 @@ impl<T, const CAP: usize, B: Behavior> ArrayDeque<T, CAP, B> {
         unsafe { std::slice::from_raw_parts(self.xs.as_ptr().cast(), CAP) }
     }
 
-    /// Entire capacity of the underlying storage
-    pub fn as_uninit_slice_mut(&mut self) -> &mut [MaybeUninit<T>] {
+    /// Returns the entire capacity of the underlying storage.
+    ///
+    /// For safe access to initialized elements, use [`Self::as_mut_slices`].
+    ///
+    /// # Safety
+    ///
+    /// Every occupied slot must contain a valid, initialized `T` when the
+    /// returned borrow ends, including during unwinding. Occupied slots are
+    /// those covered by [`Self::as_slices`], in their physical positions in
+    /// this buffer. The length and position of the deque are not changed by
+    /// this method. Replacing an occupied slot with `MaybeUninit::uninit()`
+    /// violates this requirement: subsequent safe access or destruction of
+    /// the deque would read uninitialized memory.
+    ///
+    /// Calling this method requires an explicit unsafe block:
+    ///
+    /// ```compile_fail,E0133
+    /// use arraydeque::ArrayDeque;
+    /// let mut deque: ArrayDeque<String, 1> = ArrayDeque::new();
+    /// deque.as_uninit_slice_mut();
+    /// ```
+    pub unsafe fn as_uninit_slice_mut(&mut self) -> &mut [MaybeUninit<T>] {
         unsafe { std::slice::from_raw_parts_mut(self.xs.as_mut_ptr().cast(), CAP) }
     }
 
@@ -1318,7 +1338,8 @@ impl<T, const CAP: usize, B: Behavior> ArrayDeque<T, CAP, B> {
         IterMut {
             tail: self.tail(),
             len: self.len(),
-            ring: self.as_uninit_slice_mut(),
+            // SAFETY: the iterator only exposes initialized slots as `&mut T`.
+            ring: unsafe { self.as_uninit_slice_mut() },
         }
     }
 
@@ -1517,7 +1538,8 @@ impl<T, const CAP: usize, B: Behavior> ArrayDeque<T, CAP, B> {
             iter: Iter {
                 tail: drain_tail,
                 len: drain_len,
-                ring: self.as_uninit_slice_mut(),
+                // SAFETY: the drain only reads the previously initialized range.
+                ring: unsafe { self.as_uninit_slice_mut() },
             },
         }
     }
@@ -1995,7 +2017,8 @@ impl<T, const CAP: usize, B: Behavior> ArrayDeque<T, CAP, B> {
         let contiguous = self.is_contiguous();
         let head = self.head();
         let tail = self.tail();
-        let buf = self.as_uninit_slice_mut();
+        // SAFETY: only the occupied slots are exposed below, as initialized `T`s.
+        let buf = unsafe { self.as_uninit_slice_mut() };
 
         if contiguous {
             let (empty, buf) = buf.split_at_mut(0);

@@ -58,6 +58,10 @@ fn main() {
 
 ## Changelog
 
+- Unreleased: `as_uninit_slice_mut()` now requires `unsafe`. Callers must
+  preserve initialized values in every occupied slot, including during unwinding.
+  Use `as_mut_slices()` for safe mutable access to the deque's elements.
+
 - 0.5.1 Make `ArrayDeque::new()` a const fn.
 
 - 0.5.0 Support consnt generic capacity. Remove `use_generic_array` feature.
