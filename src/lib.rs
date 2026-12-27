@@ -1511,14 +1511,11 @@ impl<T, const CAP: usize, B: Behavior> ArrayDeque<T, CAP, B> {
         unsafe { self.set_len(start) }
 
         Drain {
-            deque: self as *mut _,
+            deque: self,
             after_tail: drain_head,
             after_len: len - end,
-            iter: Iter {
-                tail: drain_tail,
-                len: drain_len,
-                ring: self.as_uninit_slice_mut(),
-            },
+            tail: drain_tail,
+            remaining: drain_len,
         }
     }
 
@@ -2377,8 +2374,9 @@ where
 {
     after_tail: usize,
     after_len: usize,
-    iter: Iter<'a, T>,
-    deque: *mut ArrayDeque<T, CAP, B>,
+    tail: usize,
+    remaining: usize,
+    deque: &'a mut ArrayDeque<T, CAP, B>,
 }
 
 impl<'a, T, const CAP: usize, B> Drop for Drain<'a, T, CAP, B>
@@ -2388,7 +2386,7 @@ where
     fn drop(&mut self) {
         for _ in self.by_ref() {}
 
-        let source_deque = unsafe { &mut *self.deque };
+        let source_deque = &mut *self.deque;
 
         let tail_len = source_deque.len();
         let head_len = self.after_len;
@@ -2431,19 +2429,32 @@ impl<'a, T, const CAP: usize, B: Behavior> Iterator for Drain<'a, T, CAP, B> {
 
     #[inline]
     fn next(&mut self) -> Option<T> {
-        self.iter.next().map(|elt| unsafe { ptr::read(elt) })
+        if self.remaining == 0 {
+            return None;
+        }
+        let index = self.tail;
+        self.tail = wrap_add(self.tail, 1, CAP);
+        self.remaining -= 1;
+        // SAFETY: This slot was initialized and is now outside the remaining range.
+        Some(unsafe { self.deque.buffer_read(index) })
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.iter.size_hint()
+        (self.remaining, Some(self.remaining))
     }
 }
 
 impl<'a, T, const CAP: usize, B: Behavior> DoubleEndedIterator for Drain<'a, T, CAP, B> {
     #[inline]
     fn next_back(&mut self) -> Option<T> {
-        self.iter.next_back().map(|elt| unsafe { ptr::read(elt) })
+        if self.remaining == 0 {
+            return None;
+        }
+        self.remaining -= 1;
+        let index = wrap_add(self.tail, self.remaining, CAP);
+        // SAFETY: This slot was initialized and is now outside the remaining range.
+        Some(unsafe { self.deque.buffer_read(index) })
     }
 }
 
@@ -2664,6 +2675,19 @@ mod tests {
             assert_eq!(iter.next(), Some(NoCopy(4)));
             assert_eq!(iter.next(), None);
         }
+    }
+
+    #[test]
+    fn test_drain_partial_double_ended() {
+        let mut deque: ArrayDeque<_, 5> = ArrayDeque::new();
+        deque.extend_back(0..5);
+        {
+            let mut drain = deque.drain(1..4);
+            assert_eq!(drain.next(), Some(1));
+            assert_eq!(drain.next_back(), Some(3));
+            assert_eq!(drain.len(), 1);
+        }
+        assert!(deque.iter().copied().eq([0, 4]));
     }
 
     #[test]
