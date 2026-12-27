@@ -982,11 +982,19 @@ impl<T, const CAP: usize, B: Behavior> ArrayDeque<T, CAP, B> {
 
     #[inline]
     unsafe fn buffer_read(&mut self, offset: usize) -> T {
+        debug_assert!(offset < CAP);
+        if offset >= CAP {
+            std::hint::unreachable_unchecked();
+        }
         ptr::read(self.ptr().add(offset))
     }
 
     #[inline]
     unsafe fn buffer_write(&mut self, offset: usize, element: T) {
+        debug_assert!(offset < CAP);
+        if offset >= CAP {
+            std::hint::unreachable_unchecked();
+        }
         ptr::write(self.ptr_mut().add(offset), element);
     }
 }
@@ -1345,7 +1353,7 @@ impl<T, const CAP: usize, B: Behavior> ArrayDeque<T, CAP, B> {
     ///
     /// Takes `O(len())` time and no extra space.
     pub fn linearize(&mut self) {
-        if self.is_contiguous() {
+        if self.len() <= CAP - self.tail() {
             return;
         }
 
@@ -1950,21 +1958,15 @@ impl<T, const CAP: usize, B: Behavior> ArrayDeque<T, CAP, B> {
     /// ```
     #[inline]
     pub fn as_slices(&self) -> (&[T], &[T]) {
-        let contiguous = self.is_contiguous();
-        let head = self.head();
         let tail = self.tail();
+        let len = self.len();
         let buf = self.as_uninit_slice();
 
-        if contiguous {
-            let (empty, buf) = buf.split_at(0);
-            unsafe {
-                (
-                    slice_assume_init_ref(&buf[tail..head]),
-                    slice_assume_init_ref(empty),
-                )
-            }
+        if len <= CAP - tail {
+            unsafe { (slice_assume_init_ref(&buf[tail..tail + len]), &[]) }
         } else {
             let (mid, right) = buf.split_at(tail);
+            let head = len - (CAP - tail);
             let (left, _) = mid.split_at(head);
 
             unsafe { (slice_assume_init_ref(right), slice_assume_init_ref(left)) }
@@ -1992,21 +1994,15 @@ impl<T, const CAP: usize, B: Behavior> ArrayDeque<T, CAP, B> {
     /// ```
     #[inline]
     pub fn as_mut_slices(&mut self) -> (&mut [T], &mut [T]) {
-        let contiguous = self.is_contiguous();
-        let head = self.head();
         let tail = self.tail();
+        let len = self.len();
         let buf = self.as_uninit_slice_mut();
 
-        if contiguous {
-            let (empty, buf) = buf.split_at_mut(0);
-            unsafe {
-                (
-                    slice_assume_init_mut(&mut buf[tail..head]),
-                    slice_assume_init_mut(empty),
-                )
-            }
+        if len <= CAP - tail {
+            unsafe { (slice_assume_init_mut(&mut buf[tail..tail + len]), &mut []) }
         } else {
             let (mid, right) = buf.split_at_mut(tail);
+            let head = len - (CAP - tail);
             let (left, _) = mid.split_at_mut(head);
 
             unsafe { (slice_assume_init_mut(right), slice_assume_init_mut(left)) }
@@ -2231,13 +2227,30 @@ where
 #[inline]
 fn wrap_add(index: usize, addend: usize, capacity: usize) -> usize {
     debug_assert!(addend <= capacity);
-    (index + addend) % capacity
+    debug_assert!(index < capacity || (capacity == 0 && index == 0));
+    if capacity.is_power_of_two() {
+        index.wrapping_add(addend) & (capacity - 1)
+    } else {
+        let rest = capacity - addend;
+        if index >= rest {
+            index - rest
+        } else {
+            index + addend
+        }
+    }
 }
 
 #[inline]
 fn wrap_sub(index: usize, subtrahend: usize, capacity: usize) -> usize {
     debug_assert!(subtrahend <= capacity);
-    (index + capacity - subtrahend) % capacity
+    debug_assert!(index < capacity || (capacity == 0 && index == 0));
+    if capacity.is_power_of_two() {
+        index.wrapping_sub(subtrahend) & (capacity - 1)
+    } else if index >= subtrahend {
+        index - subtrahend
+    } else {
+        index + (capacity - subtrahend)
+    }
 }
 
 /// `ArrayDeque` iterator
@@ -2257,7 +2270,12 @@ impl<'a, T> Iterator for Iter<'a, T> {
             return None;
         }
         let tail = self.tail;
-        self.tail = wrap_add(self.tail, 1, self.ring.len());
+        let next_tail = tail + 1;
+        self.tail = if next_tail == self.ring.len() {
+            0
+        } else {
+            next_tail
+        };
         self.len -= 1;
         unsafe { Some(self.ring.get_unchecked(tail).assume_init_ref()) }
     }
@@ -2309,7 +2327,12 @@ impl<'a, T> Iterator for IterMut<'a, T> {
             return None;
         }
         let tail = self.tail;
-        self.tail = wrap_add(self.tail, 1, self.ring.len());
+        let next_tail = tail + 1;
+        self.tail = if next_tail == self.ring.len() {
+            0
+        } else {
+            next_tail
+        };
         self.len -= 1;
         unsafe {
             let elem = self.ring.get_unchecked_mut(tail).assume_init_mut();
@@ -3085,5 +3108,200 @@ mod tests {
         assert_eq!(tester, [1, 2, 3].into());
         tester.extend_back([4, 5]);
         assert_eq!(tester, [3, 4, 5].into());
+    }
+
+    #[test]
+    fn test_wrap_add_sub_exhaustive() {
+        for cap in [1usize, 2, 3, 7, 8, 13, 16, 100] {
+            for idx in 0..cap {
+                for delta in 0..=cap {
+                    assert_eq!(
+                        wrap_add(idx, delta, cap),
+                        (idx + delta) % cap,
+                        "wrap_add({}, {}, {})",
+                        idx,
+                        delta,
+                        cap
+                    );
+                    assert_eq!(
+                        wrap_sub(idx, delta, cap),
+                        (idx + cap - delta) % cap,
+                        "wrap_sub({}, {}, {})",
+                        idx,
+                        delta,
+                        cap
+                    );
+                }
+            }
+        }
+
+        // Large non-power-of-two capacity spot checks
+        let cap = 1000usize;
+        for &idx in &[0, 1, 2, 499, 500, 998, 999] {
+            for &delta in &[0, 1, 2, 499, 500, 999, 1000] {
+                assert_eq!(wrap_add(idx, delta, cap), (idx + delta) % cap);
+                assert_eq!(wrap_sub(idx, delta, cap), (idx + cap - delta) % cap);
+            }
+        }
+
+        // Zero capacity and usize::MAX overflow-free boundary checks
+        assert_eq!(wrap_add(0, 0, 0), 0);
+        assert_eq!(wrap_sub(0, 0, 0), 0);
+        assert_eq!(wrap_add(usize::MAX - 5, 10, usize::MAX), 5);
+        assert_eq!(
+            wrap_add(usize::MAX - 1, usize::MAX, usize::MAX),
+            usize::MAX - 1
+        );
+        assert_eq!(wrap_sub(3, usize::MAX - 2, usize::MAX), 5);
+        assert_eq!(wrap_sub(0, usize::MAX, usize::MAX), 0);
+        assert_eq!(
+            wrap_sub(usize::MAX - 1, usize::MAX, usize::MAX),
+            usize::MAX - 1
+        );
+    }
+
+    #[test]
+    fn test_wraparound_capacities() {
+        fn check_cap<const CAP: usize>() {
+            let mut dq: ArrayDeque<usize, CAP, Saturating> = ArrayDeque::new();
+            let mut model = std::collections::VecDeque::with_capacity(CAP);
+            let steps = 3 * CAP + 5;
+
+            // Fill to full from back, then verify linearize when tail == 0 && len == CAP
+            for i in 0..CAP {
+                assert!(dq.push_back(i).is_ok());
+                model.push_back(i);
+            }
+            assert!(dq.push_back(CAP).is_err());
+            dq.linearize();
+            assert!(dq.as_slices().1.is_empty());
+            assert_eq!(dq.as_slices().0.len(), CAP);
+            assert!(dq.iter().copied().eq(model.iter().copied()));
+            assert!(dq.iter().rev().copied().eq(model.iter().rev().copied()));
+
+            // Steady-state push_back / pop_front wraparound
+            for i in CAP..steps {
+                assert_eq!(dq.pop_front(), model.pop_front());
+                assert!(dq.push_back(i).is_ok());
+                model.push_back(i);
+
+                if i % (CAP.max(4) / 4).max(1) == 0 || i == steps - 1 {
+                    assert_eq!(dq.len(), model.len());
+                    assert_eq!(dq.get(0), model.front());
+                    assert_eq!(dq.get(CAP / 2), model.get(CAP / 2));
+                    assert_eq!(dq.get(CAP - 1), model.get(CAP - 1));
+                    assert_eq!(dq.get(CAP), None);
+
+                    let (a, b) = dq.as_slices();
+                    let combined: Vec<usize> = a.iter().chain(b.iter()).copied().collect();
+                    let expected: Vec<usize> = model.iter().copied().collect();
+                    assert_eq!(combined, expected);
+                    assert!(dq.iter().copied().eq(expected.iter().copied()));
+                    assert!(dq.iter().rev().copied().eq(expected.iter().rev().copied()));
+                }
+            }
+
+            // Interleaved double-ended iteration (Iter & IterMut)
+            {
+                let mut it = dq.iter();
+                let mut mit = model.iter();
+                let mut flip = false;
+                while let Some(expected) = if flip { mit.next_back() } else { mit.next() } {
+                    let got = if flip { it.next_back() } else { it.next() };
+                    assert_eq!(got, Some(expected));
+                    flip = !flip;
+                }
+                assert_eq!(it.next(), None);
+                assert_eq!(it.next_back(), None);
+            }
+            {
+                let mut it = dq.iter_mut();
+                let mut mit = model.iter_mut();
+                let mut flip = false;
+                while let Some(expected) = if flip { mit.next_back() } else { mit.next() } {
+                    let got = if flip { it.next_back() } else { it.next() };
+                    let g = got.unwrap();
+                    *g += 1000;
+                    *expected += 1000;
+                    assert_eq!(*g, *expected);
+                    flip = !flip;
+                }
+                assert_eq!(it.next(), None);
+                assert_eq!(it.next_back(), None);
+            }
+
+            // Steady-state push_front / pop_back reverse wraparound
+            for i in 0..steps {
+                assert_eq!(dq.pop_back(), model.pop_back());
+                assert!(dq.push_front(i + 10_000).is_ok());
+                model.push_front(i + 10_000);
+            }
+            let expected: Vec<usize> = model.iter().copied().collect();
+            assert!(dq.iter().copied().eq(expected.iter().copied()));
+            assert!(dq.iter().rev().copied().eq(expected.iter().rev().copied()));
+            let (a, b) = dq.as_mut_slices();
+            let combined: Vec<usize> = a.iter().chain(b.iter()).copied().collect();
+            assert_eq!(combined, expected);
+
+            // End-aligned contiguous linearize check (tail > 0 && tail + len == CAP)
+            if CAP > 1 {
+                dq.clear();
+                unsafe {
+                    dq.set_tail(1);
+                    dq.set_len(0);
+                }
+                for i in 0..(CAP - 1) {
+                    assert!(dq.push_back(i).is_ok());
+                }
+                assert_eq!(dq.tail() + dq.len(), CAP);
+                dq.linearize();
+                assert!(dq.as_slices().1.is_empty());
+                assert_eq!(dq.as_slices().0.len(), CAP - 1);
+                assert!(dq.iter().copied().eq(0..(CAP - 1)));
+            }
+
+            // Wrapping push_back and push_front
+            let mut wq: ArrayDeque<usize, CAP, Wrapping> = ArrayDeque::new();
+            for i in 0..steps {
+                let evicted = wq.push_back(i);
+                if i < CAP {
+                    assert_eq!(evicted, None);
+                } else {
+                    assert_eq!(evicted, Some(i - CAP));
+                }
+            }
+            assert!(wq.iter().copied().eq((steps - CAP)..steps));
+            assert!(wq.iter().rev().copied().eq(((steps - CAP)..steps).rev()));
+
+            let mut wq2: ArrayDeque<usize, CAP, Wrapping> = ArrayDeque::new();
+            for i in 0..steps {
+                let evicted = wq2.push_front(i);
+                if i < CAP {
+                    assert_eq!(evicted, None);
+                } else {
+                    assert_eq!(evicted, Some(i - CAP));
+                }
+            }
+            assert!(wq2.iter().copied().eq(((steps - CAP)..steps).rev()));
+        }
+
+        check_cap::<1>();
+        check_cap::<2>();
+        check_cap::<3>();
+        check_cap::<7>();
+        check_cap::<16>();
+        check_cap::<100>();
+        check_cap::<1000>();
+    }
+
+    #[test]
+    fn test_zero_capacity_slices_and_linearize() {
+        let mut dq: ArrayDeque<usize, 0> = ArrayDeque::new();
+        assert_eq!(dq.as_slices(), (&[][..], &[][..]));
+        assert_eq!(dq.as_mut_slices(), (&mut [][..], &mut [][..]));
+        dq.linearize();
+        dq.clear();
+        assert_eq!(dq.iter().next(), None);
+        assert_eq!(dq.iter().next_back(), None);
     }
 }
